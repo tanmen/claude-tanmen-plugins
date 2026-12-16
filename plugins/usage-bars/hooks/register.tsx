@@ -81,6 +81,11 @@ function isStoredWindows(value: unknown): value is StoredWindows {
   return Array.isArray(v.windows) && typeof v.readAt === 'number'
 }
 
+// 今の値として扱える記録か。古ければ、開いた時点の値として灰色で出すだけにする
+function isCurrent(stored: StoredWindows, now: number): boolean {
+  return now - stored.readAt < REFRESH_MS
+}
+
 // hit.ts が知らせてきた、押されたバー
 function windowKindOf(data: unknown): WindowKind | null {
   if (typeof data !== 'object' || data === null) return null
@@ -198,7 +203,7 @@ function shownWindows(snap: UsageSnapshot) {
   return WINDOWS.filter(({ kind }) => !(kind === 'five_hour' && hasNoFiveHour))
 }
 
-function windowMeter(snap: UsageSnapshot,{ kind, group, label }: (typeof WINDOWS)[number], now: number): Meter {
+function windowMeter(snap: UsageSnapshot, { kind, group, label }: (typeof WINDOWS)[number], now: number): Meter {
   const { windows, isCarriedOver } = snap[group]
   const win = windows.find(w => w.kind === kind)
   if (win === undefined) {
@@ -316,7 +321,7 @@ async function refreshWindows($: EngineInterface, maxAgeMs: number | null): Prom
   for (const group of GROUPS) {
     const stored = await $.store.get(STORED[group])
     // 古い記録は今の値として取り込まない（開いた時点の記録は carriedOver が灰色で出している）
-    if (isStoredWindows(stored) && now - stored.readAt < REFRESH_MS) await adopt($, group, stored)
+    if (isStoredWindows(stored) && isCurrent(stored, now)) await adopt($, group, stored)
   }
   if (maxAgeMs === null) return
 
@@ -343,7 +348,7 @@ async function refreshWindows($: EngineInterface, maxAgeMs: number | null): Prom
 async function carriedOver($: EngineInterface, group: WindowGroup, now: number): Promise<Reading> {
   const stored = isPlanless ? undefined : await $.store.get(STORED[group])
   if (!isStoredWindows(stored)) return NO_READING
-  return { windows: stored.windows, readAt: stored.readAt, isCarriedOver: now - stored.readAt >= REFRESH_MS }
+  return { windows: stored.windows, readAt: stored.readAt, isCarriedOver: !isCurrent(stored, now) }
 }
 
 // 1 分ごと: 別のセッションの値の取り込み・帯が見られていて古ければ読み直し・「あと何分」の描き直し
