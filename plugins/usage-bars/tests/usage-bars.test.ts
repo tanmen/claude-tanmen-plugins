@@ -364,7 +364,51 @@ test('応答が 5h / 7d を新しく保っていても、Fable が 5 分より�
   expect(counts).toEqual([1, 1, 1, 1, 2, 2])
 })
 
-const SEVEN_DAY_ONLY = { five_hour: null, seven_day: { utilization: 61, resets_at: '2026-10-18T02:59:59.943679+00:00' }, limits: LIMITS.slice(1) }
+test('使用量 API を読んでいる間に届いた応答の値を、API の値で古く戻さない', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.UTC(2026, 9, 13, 8, 0) })
+  const now = clock.now()
+  const store = sharedStore(on)
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 200_000 }, rateLimits: [] } }))
+  on('session.authorize', () => ({ value: { handle: 'credential-handle', kind: 'bearer' } }))
+  // API の答えを、こちらが渡すまで待たせる
+  let answer = () => {}
+  const isAnswered = new Promise<void>(resolve => {
+    answer = resolve
+  })
+  let requests = 0
+  on('http.fetch', async () => {
+    requests += 1
+    await isAnswered
+    const body = { seven_day: { utilization: 61, resets_at: '2026-10-18T02:59:59.943679+00:00' }, limits: LIMITS }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(body) } }
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.measure', ($, e) => ({ changed: e.changed }))
+  on('ui.render', () => ({ type: 'Box' }))
+
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(requests).toBe(1)
+
+  await clock.advance(2_000)
+  await $.session.measure({
+    context: { tokens: 1_000, window: 200_000, percent: 1 },
+    rateLimits: [{ kind: 'seven_day', percentUsed: 64, resetsAt: new Date(now + 24 * HOUR).toISOString() }],
+    changed: ['rateLimits'],
+  })
+  await clock.advance(1_000)
+  answer()
+  await clock.settle()
+
+  const [sevenDay, fable] = await barSources($)
+  expect(sevenDay).toContain('>64%<')
+  // Fable は API でしか読めないので、その答えが入る
+  expect(fable).toContain('>10%<')
+  expect(store.get('windows')).toMatchObject({ readAt: now + 2_000, windows: [{ kind: 'seven_day', percentUsed: 64 }] })
+  expect(store.get('fable')).toMatchObject({ readAt: now, windows: [{ kind: 'fable', percentUsed: 10 }] })
+})
+
+const SEVEN_DAY_ONLY ={ five_hour: null, seven_day: { utilization: 61, resets_at: '2026-10-18T02:59:59.943679+00:00' }, limits: LIMITS.slice(1) }
 
 // どのバーが出ているかを、描かれた名前で返す
 async function barLabels($: Parameters<TestBody>[0]) {

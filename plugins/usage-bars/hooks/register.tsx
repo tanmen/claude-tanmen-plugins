@@ -336,10 +336,11 @@ async function refreshWindows($: EngineInterface, maxAgeMs: number | null): Prom
 
   const usage = await fetchUsage($)
   if (usage === undefined) return
-  const readAt = await $.clock.now()
+  // 読みに行った時刻の値として扱う。読んでいる間に応答や別のセッションの値が届いていれば、そちらの方が新しい
   for (const group of GROUPS) {
-    const value: StoredWindows = { windows: usage[group], readAt }
-    await $.store.set(STORED[group], value)
+    const value: StoredWindows = { windows: usage[group], readAt: now }
+    const stored = await $.store.get(STORED[group])
+    if (!isStoredWindows(stored) || stored.readAt < now) await $.store.set(STORED[group], value)
     await adopt($, group, value)
   }
 }
