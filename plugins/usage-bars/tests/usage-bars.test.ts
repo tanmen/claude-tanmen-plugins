@@ -17,13 +17,21 @@ const BAND = {
 
 const HOUR = 3_600_000
 
-test('Desktop の帯に context・5h・7d の 3 本を SVG で出す', async ($, on) => {
+test('Desktop の帯に 5h・7d・Fable の 3 本を SVG で出す。context は出さない', async ($, on) => {
   const clock = mock.clock(on)
-  mock.store(on)
+  const now = clock.now()
+  mock.store(on, {
+    fable: { windows: [{ kind: 'fable', percentUsed: 55, resetsAt: new Date(now + 52 * HOUR).toISOString() }], readAt: now },
+  })
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 1_000_000 }, rateLimits: [] } }))
+  on('session.authorize', () => ({ value: { handle: 'credential-handle', kind: 'bearer' } }))
+  usageApi(on, 503, {})
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.measure', ($, e) => ({ changed: e.changed }))
   on('ui.render', () => ({ type: 'Box' }))
 
-  const now = clock.now()
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  // 応答が運んでくるのは 5h / 7d だけ。記録から出した Fable は消えない
   await $.session.measure({
     context: { tokens: 340_000, window: 1_000_000, percent: 34 },
     rateLimits: [
@@ -37,20 +45,24 @@ test('Desktop の帯に context・5h・7d の 3 本を SVG で出す', async ($,
   const bars = await ui.findAll({ type: 'Svg' })
   expect(bars).toHaveLength(3)
 
-  const [context, fiveHour, sevenDay] = bars.map(bar => ({
+  const [fiveHour, sevenDay, fable] = bars.map(bar => ({
     source: String(bar.props.source),
     alt: String(bar.props.alt),
   }))
-  expect(context?.source).toContain('>34%<')
-  expect(context?.source).toContain('width="34%"')
-  expect(context?.alt).toContain('340K / 1M')
+  expect(fiveHour?.source).toContain('>5h<')
   expect(fiveHour?.source).toContain('>12%<')
+  expect(fiveHour?.source).toContain('width="12%"')
   expect(fiveHour?.source).toContain('>3h20m<')
   expect(fiveHour?.source).toContain('#5DCAA5')
+  expect(sevenDay?.source).toContain('>7d<')
   expect(sevenDay?.source).toContain('>82%<')
   expect(sevenDay?.source).toContain('>2d4h<')
   // 80% 以上は赤
   expect(sevenDay?.source).toContain('#F09595')
+  expect(fable?.source).toContain('>Fable<')
+  expect(fable?.source).toContain('>55%<')
+  expect(fable?.source).toContain('>2d4h<')
+  expect(fable?.source).toContain('#EF9F27')
   await ui.unmount()
 })
 
@@ -144,7 +156,7 @@ test('5h / 7d が無い間は前回の値を色を落として出す', async ($,
   await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
 
   const ui = await $.ui.mount({ plugin: 'usage-bars', surface: 'desktop', ...BAND })
-  const [, fiveHour, sevenDay] = (await ui.findAll({ type: 'Svg' })).map(bar => ({
+  const [fiveHour, sevenDay] = (await ui.findAll({ type: 'Svg' })).map(bar => ({
     source: String(bar.props.source),
     alt: String(bar.props.alt),
   }))
@@ -172,7 +184,7 @@ test('色は表示する数字で決める（79.6 は「80%」で赤）', async 
   })
 
   const ui = await $.ui.mount({ plugin: 'usage-bars', surface: 'desktop', ...BAND })
-  const [, fiveHour, sevenDay] = (await ui.findAll({ type: 'Svg' })).map(bar => String(bar.props.source))
+  const [fiveHour, sevenDay] = (await ui.findAll({ type: 'Svg' })).map(bar => String(bar.props.source))
   expect(fiveHour).toContain('>80%<')
   expect(fiveHour).toContain('#F09595')
   expect(sevenDay).toContain('>50%<')
@@ -186,6 +198,10 @@ test('応答が来ても 5h / 7d が空なら、持ち越した値を消す（AP
   mock.store(on, {
     windows: {
       windows: [{ kind: 'five_hour', percentUsed: 40, resetsAt: new Date(now + HOUR).toISOString() }],
+      readAt: now - 10 * 60_000,
+    },
+    fable: {
+      windows: [{ kind: 'fable', percentUsed: 41, resetsAt: new Date(now + HOUR).toISOString() }],
       readAt: now - 10 * 60_000,
     },
   })
@@ -204,10 +220,15 @@ test('応答が来ても 5h / 7d が空なら、持ち越した値を消す（AP
   })
 
   const ui = await $.ui.mount({ plugin: 'usage-bars', surface: 'desktop', ...BAND })
-  const [, fiveHour] = (await ui.findAll({ type: 'Svg' })).map(bar => String(bar.props.source))
+  const [fiveHour, , fable] = (await ui.findAll({ type: 'Svg' })).map(bar => String(bar.props.source))
   expect(fiveHour).toContain('>--<')
   expect(fiveHour).not.toContain('>40%<')
+  expect(fable).toContain('>--<')
   await ui.unmount()
+
+  // 次の取り込みで、同じ古い記録を今の値として戻さない
+  await clock.advance(60_000)
+  expect((await barSources($)).map(source => source.includes('>--<'))).toEqual([true, true, true])
 })
 
 async function barHeights($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) {
@@ -245,6 +266,15 @@ function sharedStore(on: Parameters<TestBody>[1], entries: Record<string, unknow
   return values
 }
 
+// 使用量 API の limits の形（Desktop 自身の使用量の表示が読んでいる行と同じ項目）
+const LIMITS = [
+  { kind: 'session', percent: 23, resets_at: '2026-10-13T10:59:59.943648+00:00', scope: null },
+  { kind: 'weekly_all', percent: 61, resets_at: '2026-10-18T02:59:59.943679+00:00', scope: null },
+  { kind: 'weekly_scoped', percent: 77, resets_at: '2026-10-18T02:59:59.943679+00:00', scope: { model: { display_name: 'Opus' } } },
+  { kind: 'weekly_scoped', percent: 88, resets_at: '2026-10-18T02:59:59.943679+00:00', scope: { model: null } },
+  { kind: 'weekly_scoped', percent: 10, resets_at: '2026-10-18T02:59:59.943679+00:00', scope: { model: { display_name: 'Fable' } } },
+]
+
 type Fetched = { url: string; auth: string | undefined; beta: string | undefined }
 
 function usageApi(on: Parameters<TestBody>[1], status: number, body: unknown) {
@@ -263,7 +293,7 @@ async function barSources($: Parameters<TestBody>[0]) {
   return sources
 }
 
-test('最初の応答を待たずに、使用量 API で 5h / 7d を読む', async ($, on) => {
+test('最初の応答を待たずに、使用量 API で 5h・7d・Fable を読む', async ($, on) => {
   const clock = mock.clock(on, { now: Date.UTC(2026, 9, 13, 8, 0) })
   const now = clock.now()
   const store = sharedStore(on, {
@@ -276,6 +306,7 @@ test('最初の応答を待たずに、使用量 API で 5h / 7d を読む', asy
     five_hour: { utilization: 23.0, resets_at: '2026-10-13T10:59:59.943648+00:00' },
     seven_day: { utilization: 61.0, resets_at: '2026-10-18T02:59:59.943679+00:00' },
     seven_day_opus: null,
+    limits: LIMITS,
   })
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('ui.render', () => ({ type: 'Box' }))
@@ -286,7 +317,7 @@ test('最初の応答を待たずに、使用量 API で 5h / 7d を読む', asy
   expect(requests).toEqual([
     { url: 'https://api.anthropic.com/api/oauth/usage', auth: 'credential-handle', beta: 'oauth-2025-04-20' },
   ])
-  const [, fiveHour, sevenDay] = await barSources($)
+  const [fiveHour, sevenDay, fable] = await barSources($)
   expect(fiveHour).toContain('>23%<')
   // 灰色（前回の値）ではなく、今の値の色
   expect(fiveHour).toContain('#5DCAA5')
@@ -294,8 +325,165 @@ test('最初の応答を待たずに、使用量 API で 5h / 7d を読む', asy
   expect(fiveHour).toContain('>3h0m<')
   expect(sevenDay).toContain('>61%<')
   expect(sevenDay).toContain('#EF9F27')
+  // 全モデルの枠でも、ほかのモデル・画面の枠でもなく、Fable の行
+  expect(fable).toContain('>10%<')
+  expect(fable).toContain('#5DCAA5')
+  expect(fable).toContain('>4d19h<')
   // 次のセッションと別のセッションのために記録する
   expect(store.get('windows')).toMatchObject({ readAt: now, windows: [{ kind: 'five_hour', percentUsed: 23 }, { kind: 'seven_day', percentUsed: 61 }] })
+  expect(store.get('fable')).toMatchObject({ readAt: now, windows: [{ kind: 'fable', percentUsed: 10 }] })
+})
+
+test('応答が 5h / 7d を新しく保っていても、Fable が 5 分より古くなれば使用量 API を読み直す', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.UTC(2026, 9, 13, 8, 0) })
+  const now = clock.now()
+  sharedStore(on)
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 200_000 }, rateLimits: [] } }))
+  on('session.authorize', () => ({ value: { handle: 'credential-handle', kind: 'bearer' } }))
+  const requests = usageApi(on, 200, { seven_day: { utilization: 61, resets_at: '2026-10-18T02:59:59.943679+00:00' }, limits: LIMITS })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.measure', ($, e) => ({ changed: e.changed }))
+  on('ui.render', () => ({ type: 'Box' }))
+
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(requests).toHaveLength(1)
+
+  // 1 分ごとに応答が届く。4 分の間は読み直さず、5 分で 1 回だけ読む
+  const counts: number[] = []
+  for (let minute = 1; minute <= 6; minute += 1) {
+    await $.session.measure({
+      context: { tokens: 1_000, window: 200_000, percent: 1 },
+      rateLimits: [{ kind: 'seven_day', percentUsed: 62, resetsAt: new Date(now + 24 * HOUR).toISOString() }],
+      changed: ['rateLimits'],
+    })
+    await barSources($)
+    await clock.advance(60_000)
+    counts.push(requests.length)
+  }
+  expect(counts).toEqual([1, 1, 1, 1, 2, 2])
+})
+
+test('使用量 API を読んでいる間に届いた応答の値を、API の値で古く戻さない', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.UTC(2026, 9, 13, 8, 0) })
+  const now = clock.now()
+  const store = sharedStore(on)
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 200_000 }, rateLimits: [] } }))
+  on('session.authorize', () => ({ value: { handle: 'credential-handle', kind: 'bearer' } }))
+  // API の答えを、こちらが渡すまで待たせる
+  let answer = () => {}
+  const isAnswered = new Promise<void>(resolve => {
+    answer = resolve
+  })
+  let requests = 0
+  on('http.fetch', async () => {
+    requests += 1
+    await isAnswered
+    const body = { seven_day: { utilization: 61, resets_at: '2026-10-18T02:59:59.943679+00:00' }, limits: LIMITS }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(body) } }
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.measure', ($, e) => ({ changed: e.changed }))
+  on('ui.render', () => ({ type: 'Box' }))
+
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(requests).toBe(1)
+
+  await clock.advance(2_000)
+  await $.session.measure({
+    context: { tokens: 1_000, window: 200_000, percent: 1 },
+    rateLimits: [{ kind: 'seven_day', percentUsed: 64, resetsAt: new Date(now + 24 * HOUR).toISOString() }],
+    changed: ['rateLimits'],
+  })
+  await clock.advance(1_000)
+  answer()
+  await clock.settle()
+
+  const [sevenDay, fable] = await barSources($)
+  expect(sevenDay).toContain('>64%<')
+  // Fable は API でしか読めないので、その答えが入る
+  expect(fable).toContain('>10%<')
+  expect(store.get('windows')).toMatchObject({ readAt: now + 2_000, windows: [{ kind: 'seven_day', percentUsed: 64 }] })
+  expect(store.get('fable')).toMatchObject({ readAt: now, windows: [{ kind: 'fable', percentUsed: 10 }] })
+})
+
+const SEVEN_DAY_ONLY ={ five_hour: null, seven_day: { utilization: 61, resets_at: '2026-10-18T02:59:59.943679+00:00' }, limits: LIMITS.slice(1) }
+
+// どのバーが出ているかを、描かれた名前で返す
+async function barLabels($: Parameters<TestBody>[0]) {
+  return (await barSources($)).map(source => ['5h', '7d', 'Fable'].find(label => source.includes(`>${label}<`)))
+}
+
+test('5 時間の枠が無いプラン（Ultra）では、5h のバーを出さない', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.UTC(2026, 9, 13, 8, 0) })
+  const now = clock.now()
+  sharedStore(on)
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 200_000 }, rateLimits: [] } }))
+  on('session.authorize', () => ({ value: { handle: 'credential-handle', kind: 'bearer' } }))
+  usageApi(on, 200, SEVEN_DAY_ONLY)
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('session.measure', ($, e) => ({ changed: e.changed }))
+  on('ui.render', () => ({ type: 'Box' }))
+
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(await barLabels($)).toEqual(['7d', 'Fable'])
+
+  // 5 時間の枠が届けば 3 本に戻り、5h の詳細を開いたまま枠が消えれば、バーも詳細も残さない
+  const sevenDay = { kind: 'seven_day', percentUsed: 62, resetsAt: new Date(now + 24 * HOUR).toISOString() }
+  const measure = (rateLimits: { kind: string; percentUsed: number; resetsAt: string }[]) =>
+    $.session.measure({ context: { tokens: 1_000, window: 200_000, percent: 1 }, rateLimits, changed: ['rateLimits'] })
+  await measure([{ kind: 'five_hour', percentUsed: 5, resetsAt: new Date(now + HOUR).toISOString() }, sevenDay])
+  expect(await barLabels($)).toEqual(['5h', '7d', 'Fable'])
+
+  const ui = await $.ui.mount({ plugin: 'usage-bars', surface: 'desktop', ...BAND })
+  await ui.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'hit-five_hour' })
+  expect((await texts(ui))[0]).toBe('5 時間の利用枠')
+  await measure([sevenDay])
+  expect(await texts(ui)).toEqual([])
+  await ui.unmount()
+  expect(await barLabels($)).toEqual(['7d', 'Fable'])
+})
+
+test('5 時間の枠が無いプランでは、開いた直後の前回の値でも 5h のバーを出さない', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.UTC(2026, 9, 13, 8, 0) })
+  const now = clock.now()
+  sharedStore(on, {
+    windows: { windows: [{ kind: 'seven_day', percentUsed: 40, resetsAt: new Date(now + HOUR).toISOString() }], readAt: now - 3 * HOUR },
+  })
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 200_000 }, rateLimits: [] } }))
+  on('session.authorize', () => ({ value: { handle: 'credential-handle', kind: 'bearer' } }))
+  usageApi(on, 503, {})
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('ui.render', () => ({ type: 'Box' }))
+
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+  expect(await barLabels($)).toEqual(['7d', 'Fable'])
+})
+
+test('使用量 API に Fable の枠が無ければ、Fable は -- のまま 5h / 7d だけを出す', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.UTC(2026, 9, 13, 8, 0) })
+  const now = clock.now()
+  sharedStore(on)
+  on('session.usage', () => ({ value: { startedAt: now, context: { window: 200_000 }, rateLimits: [] } }))
+  on('session.authorize', () => ({ value: { handle: 'credential-handle', kind: 'bearer' } }))
+  usageApi(on, 200, {
+    five_hour: { utilization: 23, resets_at: '2026-10-13T10:59:59.943648+00:00' },
+    seven_day: { utilization: 61, resets_at: '2026-10-18T02:59:59.943679+00:00' },
+    limits: LIMITS.filter(row => row.scope?.model?.display_name !== 'Fable'),
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('ui.render', () => ({ type: 'Box' }))
+
+  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
+  await clock.settle()
+
+  const [fiveHour, sevenDay, fable] = await barSources($)
+  expect(fiveHour).toContain('>23%<')
+  expect(sevenDay).toContain('>61%<')
+  expect(fable).toContain('>--<')
 })
 
 test('別のセッションが少し前に読んだ値があれば、API を読まずにそれを出す', async ($, on) => {
@@ -303,6 +491,7 @@ test('別のセッションが少し前に読んだ値があれば、API を読�
   const now = clock.now()
   sharedStore(on, {
     windows: { windows: [{ kind: 'five_hour', percentUsed: 12, resetsAt: new Date(now + HOUR).toISOString() }], readAt: now - 60_000 },
+    fable: { windows: [{ kind: 'fable', percentUsed: 13, resetsAt: new Date(now + HOUR).toISOString() }], readAt: now - 60_000 },
   })
   on('session.usage', () => ({ value: { startedAt: now, context: { window: 200_000 }, rateLimits: [] } }))
   on('session.authorize', () => ({ value: { handle: 'credential-handle', kind: 'bearer' } }))
@@ -314,9 +503,11 @@ test('別のセッションが少し前に読んだ値があれば、API を読�
   await clock.settle()
 
   expect(requests).toHaveLength(0)
-  const [, fiveHour] = await barSources($)
+  const [fiveHour, , fable] = await barSources($)
   expect(fiveHour).toContain('>12%<')
   expect(fiveHour).toContain('#5DCAA5')
+  expect(fable).toContain('>13%<')
+  expect(fable).toContain('#5DCAA5')
 })
 
 test('1 分ごとに、別のセッションが記録した新しい値を取り込む', async ($, on) => {
@@ -334,17 +525,23 @@ test('1 分ごとに、別のセッションが記録した新しい値を取り
 
   await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
   await clock.settle()
-  expect((await barSources($))[1]).not.toContain('#5DCAA5')
+  expect((await barSources($))[0]).not.toContain('#5DCAA5')
 
   store.set('windows', {
     windows: [{ kind: 'five_hour', percentUsed: 55, resetsAt: new Date(now + HOUR).toISOString() }],
     readAt: now + 30_000,
   })
+  store.set('fable', {
+    windows: [{ kind: 'fable', percentUsed: 85, resetsAt: new Date(now + HOUR).toISOString() }],
+    readAt: now + 30_000,
+  })
   await clock.advance(60_000)
 
-  const [, fiveHour] = await barSources($)
+  const [fiveHour, , fable] = await barSources($)
   expect(fiveHour).toContain('>55%<')
   expect(fiveHour).toContain('#EF9F27')
+  expect(fable).toContain('>85%<')
+  expect(fable).toContain('#F09595')
 })
 
 // API キーと、資格情報の無いセッション（3P プロバイダ・ゲートウェイ）。同じマシンのサブスクリプションのセッションが
@@ -353,11 +550,12 @@ for (const [name, authorization] of [
   ['API キー', { handle: 'credential-handle', kind: 'api-key' }],
   ['3P プロバイダ・ゲートウェイ', null],
 ] as const) {
-  test(`${name}のセッションでは、共有の 5h / 7d も API も使わない`, async ($, on) => {
+  test(`${name}のセッションでは、共有の値も API も使わない`, async ($, on) => {
     const clock = mock.clock(on, { now: Date.UTC(2026, 9, 13, 8, 0) })
     const now = clock.now()
     const store = sharedStore(on, {
       windows: { windows: [{ kind: 'five_hour', percentUsed: 12, resetsAt: new Date(now + HOUR).toISOString() }], readAt: now - 60_000 },
+      fable: { windows: [{ kind: 'fable', percentUsed: 12, resetsAt: new Date(now + HOUR).toISOString() }], readAt: now - 60_000 },
     })
     on('session.usage', () => ({ value: { startedAt: now, context: { window: 200_000 }, rateLimits: [] } }))
     on('session.authorize', () => ({ value: authorization }))
@@ -374,7 +572,8 @@ for (const [name, authorization] of [
     await clock.advance(60_000)
 
     expect(requests).toHaveLength(0)
-    expect((await barSources($))[1]).toContain('>--<')
+    const sources = await barSources($)
+    expect(sources.map(source => source.includes('>--<'))).toEqual([true, true, true])
   })
 }
 
@@ -402,16 +601,20 @@ test('バーを押すとリセットの日時を出し、同じバーをもう�
   expect(await ui.findAll({ type: 'Svg' })).toHaveLength(3)
   // 押したバーを縁取りで示す
   const outlined = (await ui.findAll({ type: 'Svg' })).map(bar => String(bar.props.source).includes('fill="none" stroke='))
-  expect(outlined).toEqual([false, false, true])
+  expect(outlined).toEqual([false, true, false])
 
   // 5h を押すと 5h の 1 行（名前と時刻）に切り替わり、縁取りが 5h に移る
   await ui.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'hit-five_hour' })
   expect(await texts(ui)).toEqual(['5 時間の利用枠', '今日 18:30 にリセット'])
-  expect((await ui.findAll({ type: 'Svg' })).map(bar => String(bar.props.source).includes('fill="none" stroke='))).toEqual([false, true, false])
+  expect((await ui.findAll({ type: 'Svg' })).map(bar => String(bar.props.source).includes('fill="none" stroke='))).toEqual([true, false, false])
 
   // 同じバーをもう一度押すと閉じる
   await ui.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'hit-five_hour' })
   expect(await texts(ui)).toEqual([])
+
+  // Fable はまだ読めていない
+  await ui.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'hit-fable' })
+  expect(await texts(ui)).toEqual(['Fable の利用枠', 'まだ値がない'])
 
   // 閉じるボタンでも閉じる
   await ui.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'hit-seven_day' })
@@ -425,59 +628,6 @@ async function texts(ui: Pick<Mounted, 'findAll'>) {
   return (await ui.findAll({ type: 'Text' })).map(text => text.text)
 }
 
-test('context のバーを押すと、トークン数と内訳を出す', async ($, on) => {
-  mock.clock(on)
-  sharedStore(on)
-  on('session.usage', ($, e) => ({
-    value: {
-      startedAt: 0,
-      context: {
-        tokens: 340_000,
-        window: 1_000_000,
-        percent: 34,
-        ...(e.breakdown === undefined
-          ? {}
-          : {
-              breakdown: {
-                categories: [
-                  { name: 'System tools', tokens: 15_000, color: 'inactive', isDeferred: false, kind: 'used' },
-                  { name: 'Messages', tokens: 300_000, color: 'permission', isDeferred: false, kind: 'used' },
-                  { name: 'MCP tools', tokens: 0, color: 'inactive', isDeferred: false, kind: 'used' },
-                  { name: 'Free space', tokens: 660_000, color: 'inactive', isDeferred: false, kind: 'free' },
-                ],
-                autoCompactThreshold: 800_000,
-              } as never,
-            }),
-      },
-      rateLimits: [],
-    },
-  }))
-  on('session.measure', ($, e) => ({ changed: e.changed }))
-  on('ui.render', () => ({ type: 'Box' }))
-  await $.session.measure({ context: { tokens: 340_000, window: 1_000_000, percent: 34 }, rateLimits: [], changed: ['context'] })
-
-  const ui = await $.ui.mount({ plugin: 'usage-bars', surface: 'desktop', ...BAND })
-  await ui.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'hit-context' })
-
-  // context を押したときだけ、見出し・内訳を色分けしたバー・凡例・自動 compact を出す。使用率は出さない
-  expect(await texts(ui)).toEqual([])
-  const section = (await ui.findAll({ type: 'Svg' })).find(svg => String(svg.props.alt).startsWith('コンテキスト'))
-  expect(String(section?.props.alt).split('\n')).toEqual([
-    'コンテキスト 340K / 1M',
-    '800K で自動 compact',
-    // 使っている分だけを多い順に。0 の行と空きは出さない
-    'Messages 300K・System tools 15K',
-  ])
-  const source = String(section?.props.source)
-  expect(source).not.toContain('34%')
-  // 自動 compact は見出しの行で、使っている量の左に並べる（右寄せの 1 かたまり）
-  expect(source).toContain('<tspan font-size="11">800K で自動 compact</tspan><tspan dx="14">340K / 1M</tspan>')
-  // 多い順に 1 色目・2 色目。幅は窓に対する割合
-  expect(source).toContain('width="30.000%" height="4" fill="#4C8BF5"')
-  expect(source).toContain('x="30.000%" y="22" width="1.500%" height="4" fill="#E8833A"')
-  await ui.unmount()
-})
-
 test('右クリックでは開かない', async ($, on) => {
   mock.clock(on)
   sharedStore(on)
@@ -486,198 +636,7 @@ test('右クリックでは開かない', async ($, on) => {
   await $.session.measure({ context: { tokens: 1_000, window: 200_000, percent: 1 }, rateLimits: [], changed: ['context'] })
 
   const ui = await $.ui.mount({ plugin: 'usage-bars', surface: 'desktop', ...BAND })
-  await ui.pointer({ type: 'up', x: 3, y: 0, button: 'right', in: 'hit-context' })
+  await ui.pointer({ type: 'up', x: 3, y: 0, button: 'right', in: 'hit-seven_day' })
   expect(await texts(ui)).toEqual([])
   await ui.unmount()
-})
-
-// session.usage の答え。breakdown を頼まれたときだけ、手元の見積もり（totalTokens）を付ける
-function contextUsage(live: { tokens: number; percent: number } | null, estimatedTokens: number) {
-  return (e: { breakdown?: string }) => ({
-    startedAt: 0,
-    context: {
-      window: 1_000_000,
-      ...(live ?? {}),
-      ...(e.breakdown === undefined ? {} : { breakdown: { totalTokens: estimatedTokens } as never }),
-    },
-    rateLimits: [],
-  })
-}
-
-async function contextBar($: Parameters<TestBody>[0]) {
-  const ui = await $.ui.mount({ plugin: 'usage-bars', surface: 'desktop', ...BAND })
-  const [bar] = await ui.findAll({ type: 'Svg' })
-  await ui.unmount()
-  return { source: String(bar?.props.source), alt: String(bar?.props.alt) }
-}
-
-test('最初の応答の前は、context を手元の見積もりで灰色に出し、応答が来たら置き換える', async ($, on) => {
-  const clock = mock.clock(on)
-  sharedStore(on)
-  const asked: string[] = []
-  const usage = contextUsage(null, 46_844)
-  on('session.usage', ($, e) => {
-    if (e.breakdown !== undefined) asked.push(e.breakdown)
-    return { value: usage(e) }
-  })
-  on('session.authorize', () => ({ value: null }))
-  on('session.start', ($, e) => ({ cwd: e.cwd }))
-  on('session.measure', ($, e) => ({ changed: e.changed }))
-  on('ui.render', () => ({ type: 'Box' }))
-
-  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
-  await clock.settle()
-
-  // 通信しない summary で数える
-  expect(asked).toEqual(['summary'])
-  const estimated = await contextBar($)
-  expect(estimated.source).toContain('>5%<')
-  expect(estimated.source).not.toContain('#5DCAA5')
-  expect(estimated.alt).toBe('context 5%（47K / 1M・応答の前の見積もり）')
-
-  // 詳細では使っている量に「約」を付ける
-  const ui = await $.ui.mount({ plugin: 'usage-bars', surface: 'desktop', ...BAND })
-  await ui.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'hit-context' })
-  const section = (await ui.findAll({ type: 'Svg' })).find(svg => String(svg.props.alt).startsWith('コンテキスト'))
-  expect(String(section?.props.alt)).toBe('コンテキスト 約 47K / 1M')
-  await ui.press({ key: 'close' })
-  await ui.unmount()
-
-  await $.session.measure({ context: { tokens: 85_968, window: 1_000_000, percent: 9 }, rateLimits: [], changed: ['context'] })
-  const live = await contextBar($)
-  expect(live.source).toContain('>9%<')
-  expect(live.source).toContain('#5DCAA5')
-  expect(live.alt).toBe('context 9%（86K / 1M）')
-})
-
-test('応答の値が先に届いていれば、遅れて返った見積もりで上書きしない', async ($, on) => {
-  const clock = mock.clock(on)
-  sharedStore(on)
-  let release = () => {}
-  const gate = new Promise<void>(resolve => {
-    release = resolve
-  })
-  const usage = contextUsage(null, 46_844)
-  on('session.usage', async ($, e) => {
-    if (e.breakdown !== undefined) await gate
-    return { value: usage(e) }
-  })
-  on('session.authorize', () => ({ value: null }))
-  on('session.start', ($, e) => ({ cwd: e.cwd }))
-  on('session.measure', ($, e) => ({ changed: e.changed }))
-  on('ui.render', () => ({ type: 'Box' }))
-
-  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
-  await $.session.measure({ context: { tokens: 85_968, window: 1_000_000, percent: 9 }, rateLimits: [], changed: ['context'] })
-  release()
-  await clock.settle()
-
-  const bar = await contextBar($)
-  expect(bar.source).toContain('>9%<')
-  expect(bar.source).toContain('#5DCAA5')
-})
-
-test('compact の直後で応答の値が無くなったら、見積もりに戻す（開いた時点の差は足さない）', async ($, on) => {
-  const clock = mock.clock(on)
-  // compact の後は MCP もメッセージも数えに入っているので、差を足すと多く出る
-  sharedStore(on, { contextGap: 27_340 })
-  const usage = contextUsage({ tokens: 300_000, percent: 30 }, 60_000)
-  on('session.usage', ($, e) => ({ value: usage(e) }))
-  on('session.authorize', () => ({ value: null }))
-  on('session.start', ($, e) => ({ cwd: e.cwd }))
-  on('session.measure', ($, e) => ({ changed: e.changed }))
-  on('ui.render', () => ({ type: 'Box' }))
-
-  // 応答の値があるうちは数えない
-  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
-  await clock.settle()
-  expect((await contextBar($)).source).toContain('>30%<')
-
-  await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
-  await clock.settle()
-  const bar = await contextBar($)
-  expect(bar.source).toContain('>6%<')
-  expect(bar.source).not.toContain('#5DCAA5')
-})
-
-test('応答が届くまでは 5 秒ごとに見積もりを数え直し、届いたら数えない', async ($, on) => {
-  const clock = mock.clock(on)
-  sharedStore(on)
-  let estimatedTokens = 58_523
-  let asked = 0
-  on('session.usage', ($, e) => {
-    if (e.breakdown !== undefined) asked += 1
-    return { value: contextUsage(null, estimatedTokens)(e) }
-  })
-  on('session.authorize', () => ({ value: null }))
-  on('session.start', ($, e) => ({ cwd: e.cwd }))
-  on('session.measure', ($, e) => ({ changed: e.changed }))
-  on('ui.render', () => ({ type: 'Box' }))
-
-  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
-  await clock.settle()
-  expect((await contextBar($)).source).toContain('>6%<')
-
-  // 開始のあとに MCP のツールが繋がった
-  estimatedTokens = 80_557
-  await clock.advance(5_000)
-  const later = await contextBar($)
-  expect(later.source).toContain('>8%<')
-  expect(later.source).not.toContain('#5DCAA5')
-
-  await $.session.measure({ context: { tokens: 85_859, window: 1_000_000, percent: 9 }, rateLimits: [], changed: ['context'] })
-  const before = asked
-  await clock.advance(15_000)
-  expect(asked).toBe(before)
-  expect((await contextBar($)).source).toContain('>9%<')
-})
-
-test('最初の応答で、開いた時点の見積もりとの差を共有の記録に残す', async ($, on) => {
-  const clock = mock.clock(on)
-  const store = sharedStore(on)
-  on('session.usage', ($, e) => ({ value: contextUsage(null, 58_523)(e) }))
-  on('session.authorize', () => ({ value: null }))
-  on('session.start', ($, e) => ({ cwd: e.cwd }))
-  on('session.measure', ($, e) => ({ changed: e.changed }))
-  on('ui.render', () => ({ type: 'Box' }))
-
-  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
-  await clock.settle()
-  // 応答が失敗した（値が無い）回では記録しない
-  await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['context'] })
-  expect(store.get('contextGap')).toBeUndefined()
-
-  await $.session.measure({ context: { tokens: 85_863, window: 1_000_000, percent: 9 }, rateLimits: [], changed: ['context'] })
-  expect(store.get('contextGap')).toBe(27_340)
-  // 2 回目の応答では記録し直さない
-  await $.session.measure({ context: { tokens: 97_442, window: 1_000_000, percent: 10 }, rateLimits: [], changed: ['context'] })
-  expect(store.get('contextGap')).toBe(27_340)
-})
-
-test('前のセッションの差を、開いた時点の見積もりに足す', async ($, on) => {
-  const clock = mock.clock(on)
-  sharedStore(on, { contextGap: 27_340 })
-  let estimatedTokens = 58_523
-  on('session.usage', ($, e) => ({ value: contextUsage(null, estimatedTokens)(e) }))
-  on('session.authorize', () => ({ value: null }))
-  on('session.start', ($, e) => ({ cwd: e.cwd }))
-  on('session.measure', ($, e) => ({ changed: e.changed }))
-  on('ui.render', () => ({ type: 'Box' }))
-
-  await $.session.start({ cwd: 'C:/work', surface: 'desktop', isInteractive: true })
-  await clock.settle()
-  const atStart = await contextBar($)
-  expect(atStart.source).toContain('>9%<')
-  expect(atStart.source).not.toContain('#5DCAA5')
-  expect(atStart.alt).toBe('context 9%（86K / 1M・応答の前の見積もり）')
-
-  // MCP のツールが繋がって数えた値が増えても、差を二重に足さない
-  estimatedTokens = 79_367
-  await clock.advance(5_000)
-  expect((await contextBar($)).source).toContain('>9%<')
-
-  // 最初のターンで差より増えたら、数えた値を出す
-  estimatedTokens = 120_000
-  await clock.advance(5_000)
-  expect((await contextBar($)).source).toContain('>12%<')
 })
