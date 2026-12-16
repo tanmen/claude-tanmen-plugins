@@ -1,22 +1,21 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { Detail, DetailKind, UsageSnapshot, UsageWindow } from '../types'
+import type { Reading, UsageSnapshot, UsageWindow, WindowGroup, WindowKind } from '../types'
 
-const snapshot = atom({ plugin: 'usage-bars', key: 'snapshot' } as const, null)
-// 押して開いたバーの詳細。閉じていれば null
-const detail = atom({ plugin: 'usage-bars', key: 'detail' } as const, null)
+// 0.5 までは context を持つ別の形だった。開いているセッションで mod が新しくなったとき、古い形の値を読まない
+const snapshot = atom({ plugin: 'usage-bars', key: 'snapshot' } as const, null, { shape: 'windows-2' })
+// 押して詳細を開いているバー。閉じていれば null
+const detail = atom({ plugin: 'usage-bars', key: 'detail' } as const, null, { shape: 'windows-2' })
 
-// 5h / 7d の最後の値。マシンの中の全セッションで共有し、開いた直後の表示と、別のセッションへの受け渡しに使う
-const STORED_WINDOWS = 'windows'
+// 枠の最後の値。マシンの中の全セッションで共有し、開いた直後の表示と、別のセッションへの受け渡しに使う。
+// 5h / 7d は応答のたびに届くが、Fable は使用量 API でしか読めず、新しさが揃わないので分けて記録する
+const GROUPS: readonly WindowGroup[] = ['common', 'fable']
+const STORED: Record<WindowGroup, string> = { common: 'windows', fable: 'fable' }
 // 使用量 API を読みに行った時刻。全セッションが同じ時に読みに行かないよう、先に書いておく
 const FETCH_CLAIM = 'fetchClaim'
-// 開いた時点の context の見積もりと、最初の応答の値の差（トークン数）。MCP のツールは開いたあとに繋がり、
-// 最初のメッセージも見積もりに入らないので、そのぶん少なく出る（Desktop の実測で 58.5K → 85.9K）。
-// 全セッションで共有し、次のセッションの開いた時点の見積もりに足す
-const CONTEXT_GAP = 'contextGap'
 
-// /usage が読むのと同じ口。応答を待たずに 5h / 7d が読める
+// /usage が読むのと同じ口。応答を待たずに読める
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
 // 手元の値がこれより古ければ使用量 API を読み直す。詳細を開いたときはもっと短く
 const REFRESH_MS = 5 * 60_000
@@ -24,22 +23,16 @@ const DETAIL_REFRESH_MS = 60_000
 const CLAIM_MS = 60_000
 // 帯がこの間描かれていなければ、見られていないとみて API は読みに行かない（別のセッションの値は取り込む）
 const VISIBLE_MS = 2 * 60_000
-// 応答の値が届くまで、context の見積もりをこの間隔で数え直す（最初のターンで増えていく分を追う）
-const ESTIMATE_MS = 5_000
 
-const WINDOWS = [
-  { kind: 'five_hour', label: '5h', title: '5 時間の利用枠' },
-  { kind: 'seven_day', label: '7d', title: '7 日の利用枠' },
-] as const
+const WINDOWS: readonly { kind: WindowKind; group: WindowGroup; label: string; title: string }[] = [
+  { kind: 'five_hour', group: 'common', label: '5h', title: '5 時間の利用枠' },
+  { kind: 'seven_day', group: 'common', label: '7d', title: '7 日の利用枠' },
+  { kind: 'fable', group: 'fable', label: 'Fable', title: 'Fable の利用枠' },
+]
 
-const DETAIL_KINDS: readonly DetailKind[] = ['context', 'five_hour', 'seven_day']
+const NO_READING: Reading = { windows: [], readAt: null, isCarriedOver: false }
 
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土']
-
-// context の詳細の色。Desktop 自身の使用量の popup（ダークテーマ）に合わせた
-const DETAIL_COLORS = { text: '#E8E6DC', muted: '#9C9A92', track: '#3A3A37' } as const
-// context の内訳の区切り。多い順に割り当てる
-const SEGMENT_COLORS = ['#4C8BF5', '#E8833A', '#3FB27F', '#B07CF0', '#E05A9B', '#8A8A85']
 
 // SVG は画像として描かれ、アプリのテーマに追従しない。Desktop のダークテーマに合わせた色
 const TRACK = '#2C2C2A'
@@ -63,15 +56,15 @@ const SIZES: Record<'compact' | 'regular', Size> = {
 }
 
 type Meter = {
-  kind: DetailKind
+  kind: WindowKind
   label: string
   percent: number | null
   // バーの右寄りに小さく出す補足（残り時間）。無ければ空
   detail: string
-  // 読み上げ用の全文。削った情報（トークン数・リセット時刻）はここに残す
+  // 読み上げ用の全文。削った情報（リセット時刻）はここに残す
   alt: string
-  // 前のセッションから持ち越した値や、応答の前の見積もり。今の値と見分けられるよう色を落とす
-  isTentative: boolean
+  // 前のセッションから持ち越した値。今の値と見分けられるよう色を落とす
+  isCarriedOver: boolean
 }
 
 type StoredWindows = { windows: UsageWindow[]; readAt: number }
@@ -89,38 +82,58 @@ function isStoredWindows(value: unknown): value is StoredWindows {
 }
 
 // hit.ts が知らせてきた、押されたバー
-function detailKindOf(data: unknown): DetailKind | null {
+function windowKindOf(data: unknown): WindowKind | null {
   if (typeof data !== 'object' || data === null) return null
   const kind = (data as { kind?: unknown }).kind
-  return DETAIL_KINDS.find(k => k === kind) ?? null
+  return WINDOWS.find(w => w.kind === kind)?.kind ?? null
 }
 
-// 使用量 API の応答から 5h / 7d を取り出す。utilization は 0〜100 の使用率、resets_at は ISO 8601
-// （小数秒が 6 桁で来るので 3 桁に詰めてから読む）。形が違えば undefined
-function parseUsage(text: string): UsageWindow[] | undefined {
-  let body: unknown
+// 使用量 API の 1 つの枠。used は 0〜100 の使用率、resetsAt は ISO 8601
+// （小数秒が 6 桁で来るので 3 桁に詰めてから読む）。使用率が無ければ空
+function toWindow(kind: WindowKind, used: unknown, resetsAt: unknown): UsageWindow[] {
+  if (typeof used !== 'number') return []
+  const percentUsed = Math.round(used * 10) / 10
+  const at = typeof resetsAt === 'string' ? Date.parse(resetsAt.replace(/(\.\d{3})\d+/, '$1')) : NaN
+  return [Number.isNaN(at) ? { kind, percentUsed } : { kind, percentUsed, resetsAt: new Date(at).toISOString() }]
+}
+
+type UsageBody = {
+  five_hour?: { utilization?: unknown; resets_at?: unknown } | null
+  seven_day?: { utilization?: unknown; resets_at?: unknown } | null
+  limits?: unknown
+}
+type LimitRow = {
+  kind?: unknown
+  percent?: unknown
+  resets_at?: unknown
+  scope?: { model?: { display_name?: unknown } | null } | null
+} | null
+
+// 使用量 API の応答から枠を取り出す。形が違えば undefined。
+// モデルごとの枠は limits の weekly_scoped の行で来て、どのモデルの行かは表示名でしか分からない
+function parseUsage(text: string): Record<WindowGroup, UsageWindow[]> | undefined {
+  let body: UsageBody | null
   try {
-    body = JSON.parse(text)
+    body = JSON.parse(text) as UsageBody | null
   } catch {
     return undefined
   }
   if (typeof body !== 'object' || body === null) return undefined
 
-  const windows: UsageWindow[] = []
-  for (const { kind } of WINDOWS) {
-    const value = (body as Record<string, unknown>)[kind]
-    if (typeof value !== 'object' || value === null) continue
-    const { utilization, resets_at: resetsAt } = value as { utilization?: unknown; resets_at?: unknown }
-    if (typeof utilization !== 'number') continue
-    const percentUsed = Math.round(utilization * 10) / 10
-    const at = typeof resetsAt === 'string' ? Date.parse(resetsAt.replace(/(\.\d{3})\d+/, '$1')) : NaN
-    windows.push(Number.isNaN(at) ? { kind, percentUsed } : { kind, percentUsed, resetsAt: new Date(at).toISOString() })
-  }
-  return windows.length > 0 ? windows : undefined
+  const rows: LimitRow[] = Array.isArray(body.limits) ? body.limits : []
+  const fableRow = rows.find(
+    row => row?.kind === 'weekly_scoped' && /fable/i.test(String(row.scope?.model?.display_name ?? '')),
+  )
+  const common = [
+    ...toWindow('five_hour', body.five_hour?.utilization, body.five_hour?.resets_at),
+    ...toWindow('seven_day', body.seven_day?.utilization, body.seven_day?.resets_at),
+  ]
+  const fable = toWindow('fable', fableRow?.percent, fableRow?.resets_at)
+  return common.length + fable.length > 0 ? { common, fable } : undefined
 }
 
 // 読めなければ undefined（今の値を残す）。資格情報は host が持ったままで、mod には渡らない
-async function fetchWindows($: EngineInterface): Promise<UsageWindow[] | undefined> {
+async function fetchUsage($: EngineInterface): Promise<Record<WindowGroup, UsageWindow[]> | undefined> {
   try {
     const auth = await $.session.authorize()
     if (auth === null || auth.kind !== 'bearer') return undefined
@@ -135,21 +148,17 @@ async function fetchWindows($: EngineInterface): Promise<UsageWindow[] | undefin
 }
 
 // 今の値より新しい読みだけを取り込む
-async function adopt($: EngineInterface, reading: StoredWindows): Promise<void> {
+async function adopt($: EngineInterface, group: WindowGroup, stored: StoredWindows): Promise<void> {
   await update($, snapshot, prev => {
-    if (prev === null || (prev.windowsReadAt !== null && prev.windowsReadAt >= reading.readAt)) return prev
-    return { ...prev, windows: reading.windows, windowsReadAt: reading.readAt, isCarriedOver: false }
+    if (prev === null) return prev
+    const { readAt } = prev[group]
+    if (readAt !== null && readAt >= stored.readAt) return prev
+    return { ...prev, [group]: { windows: stored.windows, readAt: stored.readAt, isCarriedOver: false } }
   })
 }
 
 function roundToMinute(ms: number): number {
   return Math.round(ms / 60_000) * 60_000
-}
-
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${Math.round(n / 100_000) / 10}M`
-  if (n >= 1_000) return `${Math.round(n / 1_000)}K`
-  return `${n}`
 }
 
 function formatRemaining(ms: number): string {
@@ -181,36 +190,31 @@ function percentText(percent: number | null): string {
   return percent === null ? '--' : `${Math.round(percent)}%`
 }
 
-function contextMeter(snap: UsageSnapshot): Meter {
-  const used = snap.contextTokens === null ? '--' : formatTokens(snap.contextTokens)
-  const suffix = snap.isContextEstimated ? '・応答の前の見積もり' : ''
-  return {
-    kind: 'context',
-    label: 'context',
-    percent: snap.contextPercent,
-    detail: '',
-    alt: `context ${percentText(snap.contextPercent)}（${used} / ${formatTokens(snap.contextWindow)}${suffix}）`,
-    isTentative: snap.isContextEstimated,
-  }
+// 出すバー。Ultra には 5 時間の枠が無く、7d だけが届くので、そのときは 5h を出さない。契約プランの名前は
+// mod から読めない。まだ何も読めていない間は無いとは言えないので、5h も -- で出す
+function shownWindows(snap: UsageSnapshot) {
+  const has = (kind: WindowKind) => snap.common.windows.some(w => w.kind === kind)
+  const hasNoFiveHour = has('seven_day') && !has('five_hour')
+  return WINDOWS.filter(({ kind }) => !(kind === 'five_hour' && hasNoFiveHour))
 }
 
-function windowMeter(snap: UsageSnapshot, kind: (typeof WINDOWS)[number]['kind'], label: string, now: number): Meter {
-  const win = snap.windows.find(w => w.kind === kind)
+function windowMeter(snap: UsageSnapshot,{ kind, group, label }: (typeof WINDOWS)[number], now: number): Meter {
+  const { windows, isCarriedOver } = snap[group]
+  const win = windows.find(w => w.kind === kind)
   if (win === undefined) {
-    return { kind, label, percent: null, detail: '', alt: `${label} まだ値がない`, isTentative: false }
+    return { kind, label, percent: null, detail: '', alt: `${label} まだ値がない`, isCarriedOver: false }
   }
 
-  const isCarriedOver = snap.isCarriedOver
   const suffix = isCarriedOver ? '・前回のセッションの値' : ''
   if (win.resetsAt === undefined) {
-    return { kind, label, percent: win.percentUsed, detail: '', alt: `${label} ${percentText(win.percentUsed)}${suffix}`, isTentative: isCarriedOver }
+    return { kind, label, percent: win.percentUsed, detail: '', alt: `${label} ${percentText(win.percentUsed)}${suffix}`, isCarriedOver }
   }
 
   // 使用量 API は 04:59:59.9 のような時刻で返すので、分に丸める
   const resetsAt = roundToMinute(Date.parse(win.resetsAt))
   // 持ち越した値の窓がもう切り替わっていれば、使用率は 0 から数え直しになっている
   if (resetsAt <= now) {
-    return { kind, label, percent: 0, detail: '', alt: `${label} 0%（リセット済み）`, isTentative: isCarriedOver }
+    return { kind, label, percent: 0, detail: '', alt: `${label} 0%（リセット済み）`, isCarriedOver }
   }
 
   const remaining = formatRemaining(resetsAt - now)
@@ -221,81 +225,25 @@ function windowMeter(snap: UsageSnapshot, kind: (typeof WINDOWS)[number]['kind']
     percent: win.percentUsed,
     detail: remaining,
     alt: `${label} ${percentText(win.percentUsed)}（あと ${remaining}・${clock} にリセット${suffix}）`,
-    isTentative: isCarriedOver,
+    isCarriedOver,
   }
 }
 
-// 詳細の 5h / 7d の 1 行（使用率の後ろに続ける部分）。リセットの日時と、前回のセッションの値ならその旨
-function windowLine(snap: UsageSnapshot, kind: (typeof WINDOWS)[number]['kind'], now: number): string {
-  const win = snap.windows.find(w => w.kind === kind)
+// 詳細の 1 行（枠の名前の後ろに続ける部分）。リセットの日時と、前回のセッションの値ならその旨
+function windowLine(snap: UsageSnapshot, { kind, group }: (typeof WINDOWS)[number], now: number): string {
+  const { windows, isCarriedOver } = snap[group]
+  const win = windows.find(w => w.kind === kind)
   if (win === undefined) return 'まだ値がない'
-  const suffix = snap.isCarriedOver ? '（前回のセッションの値）' : ''
+  const suffix = isCarriedOver ? '（前回のセッションの値）' : ''
   if (win.resetsAt === undefined) return suffix
   const at = roundToMinute(Date.parse(win.resetsAt))
   if (at <= now) return `リセット済み${suffix}`
   return `${formatResetAt(new Date(at), new Date(now))} にリセット${suffix}`
 }
 
-// 詳細の context。見出しの行に自動 compact の閾値と使っている量、/context と同じ分け方の内訳（手元での見積もり。通信しない）を色分けした細いバー、
-// 多い順に 4 つの凡例。使用率は下のバーと重なるので出さない。幅は % で書き、帯の幅に合わせて伸び縮みさせる
-function contextSvg(open: Detail, snap: UsageSnapshot): { source: string; alt: string } {
-  const parts: string[] = []
-  const alt: string[] = []
-  const used = snap.contextTokens === null ? '--' : formatTokens(snap.contextTokens)
-  const summary = `${snap.isContextEstimated ? '約 ' : ''}${used} / ${formatTokens(snap.contextWindow)}`
-  // 右寄せの 1 かたまりで、自動 compact を使っている量の左に置く
-  const compact = open.autoCompactAt === null ? null : `${formatTokens(open.autoCompactAt)} で自動 compact`
-  const compactSpan = compact === null ? '' : `<tspan font-size="11">${escapeXml(compact)}</tspan><tspan dx="14">`
-  parts.push(`<text x="0" y="14" font-size="13" font-weight="600" fill="${DETAIL_COLORS.text}">コンテキスト</text>`)
-  parts.push(
-    `<text x="100%" y="14" font-size="12" fill="${DETAIL_COLORS.muted}" text-anchor="end">${compactSpan}${escapeXml(summary)}${compact === null ? '' : '</tspan>'}</text>`,
-  )
-  alt.push(`コンテキスト ${summary}`)
-  if (compact !== null) alt.push(compact)
-
-  parts.push(`<rect y="22" width="100%" height="4" rx="2" fill="${DETAIL_COLORS.track}"/>`)
-  const categories = open.categories ?? []
-  if (categories.length > 0 && snap.contextWindow > 0) {
-    let x = 0
-    categories.forEach((c, i) => {
-      const width = Math.min(100 - x, (c.tokens / snap.contextWindow) * 100)
-      if (width <= 0) return
-      const color = SEGMENT_COLORS[i % SEGMENT_COLORS.length]
-      parts.push(`<rect x="${x.toFixed(3)}%" y="22" width="${width.toFixed(3)}%" height="4" fill="${color}"/>`)
-      x += width
-    })
-  } else if (snap.contextPercent !== null) {
-    const fill = toneOf(contextMeter(snap)).fill
-    parts.push(`<rect y="22" width="${Math.min(100, snap.contextPercent)}%" height="4" rx="2" fill="${fill}"/>`)
-  }
-
-  const lines: string[] = []
-  if (open.categories === null) {
-    lines.push(`<tspan fill="${DETAIL_COLORS.muted}">内訳を数えている…</tspan>`)
-  } else if (categories.length > 0) {
-    // 色はバーの区切りと同じ
-    lines.push(
-      categories
-        .slice(0, 4)
-        .map((c, i) => `<tspan fill="${SEGMENT_COLORS[i]}">●</tspan><tspan fill="${DETAIL_COLORS.muted}"> ${escapeXml(`${c.name} ${formatTokens(c.tokens)}`)}  </tspan>`)
-        .join(''),
-    )
-    alt.push(categories.map(c => `${c.name} ${formatTokens(c.tokens)}`).join('・'))
-  }
-  lines.forEach((line, i) => parts.push(`<text x="0" y="${42 + i * 16}" font-size="11">${line}</text>`))
-
-  const height = lines.length === 0 ? 30 : 42 + (lines.length - 1) * 16 + 6
-  const source = [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="${height}" font-family="${FONT}">`,
-    ...parts,
-    `</svg>`,
-  ].join('')
-  return { source, alt: alt.join('\n') }
-}
-
 function toneOf(meter: Meter) {
-  // 前のセッションから持ち越した値・応答の前の見積もりは、今の値と見分けられるよう色を落とす
-  if (meter.percent === null || meter.isTentative) return TONES.none
+  // 前のセッションから持ち越した値は、今の値と見分けられるよう色を落とす
+  if (meter.percent === null || meter.isCarriedOver) return TONES.none
   // 表示する数字（四捨五入）で判定する。79.6 を「80%」と出しながら黄にしない
   const shown = Math.round(meter.percent)
   if (shown >= 80) return TONES.high
@@ -356,37 +304,46 @@ function meterSvg(meter: Meter, size: Size, isSelected: boolean): string {
   ].join('')
 }
 
-// サブスクリプションの資格情報が無いセッション（API キー・3P プロバイダ・ゲートウェイ）。5h / 7d は無いので、
+// サブスクリプションの資格情報が無いセッション（API キー・3P プロバイダ・ゲートウェイ）。利用枠は無いので、
 // 共有の値も出さず、使用量 API も読まない
 let isPlanless = false
 let lastDrawnAt = 0
-// このセッションを開いた時点の見積もりと、それに足す差。最初の応答の値が届くまでだけ使う
-// （compact の後は MCP もメッセージも見積もりに入っているので、差は足さない）
-let isBeforeFirstResponse = true
-let startEstimate: number | null = null
-let startGap = 0
 
 // 別のセッションが記録した新しい値を取り込み、それでも古ければ使用量 API を読む（maxAgeMs が null なら読まない）
 async function refreshWindows($: EngineInterface, maxAgeMs: number | null): Promise<void> {
   if (isPlanless) return
-  const stored = await $.store.get(STORED_WINDOWS)
-  if (isStoredWindows(stored)) await adopt($, stored)
+  const now = await $.clock.now()
+  for (const group of GROUPS) {
+    const stored = await $.store.get(STORED[group])
+    // 古い記録は今の値として取り込まない（開いた時点の記録は carriedOver が灰色で出している）
+    if (isStoredWindows(stored) && now - stored.readAt < REFRESH_MS) await adopt($, group, stored)
+  }
   if (maxAgeMs === null) return
 
   const snap = await read($, snapshot)
-  const now = await $.clock.now()
   if (snap === null) return
-  if (!snap.isCarriedOver && snap.windowsReadAt !== null && now - snap.windowsReadAt < maxAgeMs) return
+  // 応答が 5h / 7d を新しく保っていても、Fable が古ければ読む
+  const isFresh = ({ readAt, isCarriedOver }: Reading) => !isCarriedOver && readAt !== null && now - readAt < maxAgeMs
+  if (GROUPS.every(group => isFresh(snap[group]))) return
   const claim = await $.store.get(FETCH_CLAIM)
   if (typeof claim === 'number' && now - claim < CLAIM_MS) return
   await $.store.set(FETCH_CLAIM, now)
 
-  const windows = await fetchWindows($)
-  if (windows === undefined) return
+  const usage = await fetchUsage($)
+  if (usage === undefined) return
   const readAt = await $.clock.now()
-  const value: StoredWindows = { windows, readAt }
-  await $.store.set(STORED_WINDOWS, value)
-  await adopt($, value)
+  for (const group of GROUPS) {
+    const value: StoredWindows = { windows: usage[group], readAt }
+    await $.store.set(STORED[group], value)
+    await adopt($, group, value)
+  }
+}
+
+// 開いた時点で、最後に記録された値。別のセッションが少し前に読んだ値なら、今の値として出す
+async function carriedOver($: EngineInterface, group: WindowGroup, now: number): Promise<Reading> {
+  const stored = isPlanless ? undefined : await $.store.get(STORED[group])
+  if (!isStoredWindows(stored)) return NO_READING
+  return { windows: stored.windows, readAt: stored.readAt, isCarriedOver: now - stored.readAt >= REFRESH_MS }
 }
 
 // 1 分ごと: 別のセッションの値の取り込み・帯が見られていて古ければ読み直し・「あと何分」の描き直し
@@ -394,43 +351,6 @@ async function tick($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
   await refreshWindows($, now - lastDrawnAt < VISIBLE_MS ? REFRESH_MS : null).catch(() => undefined)
   $.ui.invalidate('ui.render')
-}
-
-// 応答の値が無い間（最初の応答の前・compact の直後）は、/context と同じ分け方の手元の見積もり（通信しない）で埋める。
-// 応答の値がもう入っていれば数えないし、数えている間に届いても上書きしない
-async function estimateContext($: EngineInterface): Promise<void> {
-  const current = await read($, snapshot)
-  if (current === null || (current.contextPercent !== null && !current.isContextEstimated)) return
-  const { context } = await $.session.usage({ breakdown: 'summary' })
-  const counted = context.breakdown?.totalTokens
-  if (counted === undefined || context.window <= 0) return
-  let tokens = counted
-  if (isBeforeFirstResponse) {
-    if (startEstimate === null) {
-      startEstimate = counted
-      const gap = await $.store.get(CONTEXT_GAP)
-      startGap = typeof gap === 'number' && gap > 0 && gap < context.window ? gap : 0
-    }
-    // 数え直して MCP の分が入ってきても差を二重に足さない。最初のターンで差より増えたら、数えた値を出す
-    tokens = Math.max(startEstimate + startGap, counted)
-  }
-  await update($, snapshot, prev => {
-    if (prev === null || (prev.contextPercent !== null && !prev.isContextEstimated)) return prev
-    // 応答の値と同じく、モデルの窓に対する割合（内訳の percentage は compact の窓に対する割合で、窓が小さいとずれる）
-    const contextPercent = (tokens / context.window) * 100
-    return { ...prev, contextPercent, contextTokens: tokens, contextWindow: context.window, isContextEstimated: true }
-  })
-}
-
-async function countContext($: EngineInterface): Promise<void> {
-  const breakdown = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
-  const categories = (breakdown?.categories ?? [])
-    .filter(c => c.kind === 'used' && c.tokens > 0)
-    .sort((a, b) => b.tokens - a.tokens)
-    .map(({ name, tokens }) => ({ name, tokens }))
-  await update($, detail, prev =>
-    prev?.kind === 'context' ? { ...prev, categories, autoCompactAt: breakdown?.autoCompactThreshold ?? null } : prev,
-  )
 }
 
 export const register: Register = (on, options) => {
@@ -441,84 +361,44 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     isPlanless = (await $.session.authorize().catch(() => null))?.kind !== 'bearer'
     const live = toWindows(usage.rateLimits)
-    const stored = live.length > 0 || isPlanless ? undefined : await $.store.get(STORED_WINDOWS)
-    const carried = isStoredWindows(stored) ? stored : undefined
+    const common: Reading =
+      live.length > 0 ? { windows: live, readAt: now, isCarriedOver: false } : await carriedOver($, 'common', now)
+    const fable = await carriedOver($, 'fable', now)
+    await update($, snapshot, () => ({ common, fable }))
 
-    await update($, snapshot, () => ({
-      contextPercent: usage.context.percent ?? null,
-      contextTokens: usage.context.tokens ?? null,
-      contextWindow: usage.context.window,
-      isContextEstimated: false,
-      windows: carried?.windows ?? live,
-      windowsReadAt: carried?.readAt ?? (live.length > 0 ? now : null),
-      // 別のセッションが少し前に読んだ値なら、今の値として出す
-      isCarriedOver: carried !== undefined && now - carried.readAt >= REFRESH_MS,
-    }))
-
-    // 最初の応答を待たずに、使用量 API で 5h / 7d を読む
+    // 最初の応答を待たずに、使用量 API で読む
     void refreshWindows($, REFRESH_MS).catch(() => undefined)
-    // 読み直し（hot reload）や再開で、もう応答の値があれば見積もらない
-    isBeforeFirstResponse = usage.context.percent === undefined
-    startEstimate = null
-    startGap = 0
-    void estimateContext($).catch(() => undefined)
-    $.clock.every(ESTIMATE_MS, () => void estimateContext($).catch(() => undefined))
-
     $.clock.every(60_000, () => void tick($))
 
     return next(e)
   })
 
   on('session.measure', async ($, e, next) => {
-    const now = await $.clock.now()
     const live = toWindows(e.rateLimits)
-    // 応答が来たのに 5h / 7d が空なら、この認証には利用枠が無い（API キーなど）。持ち越した値はもう出さない
-    const hasNoWindows = live.length === 0 && e.context.tokens !== undefined
-
-    // 応答の値が無い（compact の直後・応答が失敗した）。見積もりを出していればそのまま残し、数え直す
-    const hasNoContext = e.context.percent === undefined
-
-    // 最初の応答の値で、開いた時点の見積もりとの差を記録する（次のセッションの見積もりに足す）
-    if (isBeforeFirstResponse && e.context.tokens !== undefined) {
-      isBeforeFirstResponse = false
-      if (startEstimate !== null) await $.store.set(CONTEXT_GAP, Math.max(0, e.context.tokens - startEstimate))
-    }
-
-    await update($, snapshot, prev => {
-      const kept = prev !== null && !(hasNoWindows && prev.isCarriedOver) ? prev : null
-      const estimated = hasNoContext && prev?.isContextEstimated === true ? prev : null
-      return {
-        contextPercent: estimated?.contextPercent ?? e.context.percent ?? null,
-        contextTokens: estimated?.contextTokens ?? e.context.tokens ?? null,
-        contextWindow: e.context.window,
-        isContextEstimated: estimated !== null,
-        windows: live.length > 0 ? live : (kept?.windows ?? []),
-        windowsReadAt: live.length > 0 ? now : (kept?.windowsReadAt ?? null),
-        isCarriedOver: live.length > 0 ? false : (kept?.isCarriedOver ?? false),
-      }
-    })
-
     if (live.length > 0) {
-      const value: StoredWindows = { windows: live, readAt: now }
-      await $.store.set(STORED_WINDOWS, value)
+      const value: StoredWindows = { windows: live, readAt: await $.clock.now() }
+      await update($, snapshot, prev => ({ common: { ...value, isCarriedOver: false }, fable: prev?.fable ?? NO_READING }))
+      await $.store.set(STORED.common, value)
+      return next(e)
     }
 
-    if (hasNoContext) void estimateContext($).catch(() => undefined)
-    // 開いている context の内訳を数え直す
-    if ((await read($, detail))?.kind === 'context') void countContext($).catch(() => undefined)
-
+    // 応答が来たのに 5h / 7d が空なら、この認証には利用枠が無い（API キーなど）。持ち越した値はもう出さない
+    const hasResponded = e.context.tokens !== undefined
+    const keep = (reading: Reading) => (hasResponded && reading.isCarriedOver ? NO_READING : reading)
+    await update($, snapshot, prev =>
+      prev === null ? { common: NO_READING, fable: NO_READING } : { common: keep(prev.common), fable: keep(prev.fable) },
+    )
     return next(e)
   })
 
   // バーに重ねた hit.ts が、押されたバーを知らせてくる。開いているバーをもう一度押すと閉じ、別のバーなら切り替える
   on('ui.message', async ($, e, next) => {
-    const kind = detailKindOf(e.data)
+    const kind = windowKindOf(e.data)
     if (kind === null) return next(e)
 
-    const isOpen = (await read($, detail))?.kind === kind
-    await update($, detail, () => (isOpen ? null : { kind, categories: null, autoCompactAt: null }))
-    if (!isOpen && kind === 'context') void countContext($).catch(() => undefined)
-    if (!isOpen && kind !== 'context') void refreshWindows($, DETAIL_REFRESH_MS).catch(() => undefined)
+    const isOpen = (await read($, detail)) === kind
+    await update($, detail, () => (isOpen ? null : kind))
+    if (!isOpen) void refreshWindows($, DETAIL_REFRESH_MS).catch(() => undefined)
 
     return next(e)
   })
@@ -535,17 +415,15 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     lastDrawnAt = now
     const { Box, Button, Client, Svg, Text } = $.ui.resolve(e)
-    const meters = [
-      contextMeter(snap),
-      ...WINDOWS.map(w => windowMeter(snap, w.kind, w.label, now)),
-    ]
+    const shown = shownWindows(snap)
+    const meters = shown.map(window => windowMeter(snap, window, now))
 
     const bars = (
       <Box flexDirection="row" gap={2}>
         {meters.map(meter => (
           // 押せる面（absolute）の基準。無いと、ほかの木と並べたときに面が帯全体に広がる
           <Box position="relative" flexDirection="column" flexGrow={1} flexShrink={1} width="30%">
-            <Svg source={meterSvg(meter, size, open?.kind === meter.kind)} alt={meter.alt} />
+            <Svg source={meterSvg(meter, size, open === meter.kind)} alt={meter.alt} />
             <Box position="absolute" top={0} left={0} right={0} bottom={0}>
               <Client key={`hit-${meter.kind}`} module="./hit.ts" props={{ kind: meter.kind }} width="100%" height="100%" />
             </Box>
@@ -553,38 +431,19 @@ export const register: Register = (on, options) => {
         ))}
       </Box>
     )
-    if (open === null) return bars
+    const opened = shown.find(w => w.kind === open)
+    if (opened === undefined) return bars
 
-    const close = <Button key="close" label="閉じる" role="dismiss" onPress={() => update($, detail, () => null)} />
-    // 押したバーの分だけを出す。context は見出し・内訳のバー・凡例、5h / 7d は名前とリセットの日時の 1 行。
-    // 使用率は下のバーと重なるので出さない
-    const window = WINDOWS.find(w => w.kind === open.kind)
-    let panel
-    if (window !== undefined) {
-      panel = (
-        <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
-          <Box flexDirection="row" gap={1}>
-            <Text bold>{window.title}</Text>
-            <Text dimColor>{windowLine(snap, window.kind, now)}</Text>
-          </Box>
-          {close}
-        </Box>
-      )
-    } else {
-      const section = contextSvg(open, snap)
-      panel = (
-        <Box flexDirection="row" gap={2} alignItems="flex-start" paddingX={1}>
-          <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-            <Svg source={section.source} alt={section.alt} />
-          </Box>
-          {close}
-        </Box>
-      )
-    }
-
+    // 押したバーの名前とリセットの日時の 1 行。使用率は下のバーと重なるので出さない
     return (
       <Box flexDirection="column" gap={1}>
-        {panel}
+        <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
+          <Box flexDirection="row" gap={1}>
+            <Text bold>{opened.title}</Text>
+            <Text dimColor>{windowLine(snap, opened, now)}</Text>
+          </Box>
+          <Button key="close" label="閉じる" role="dismiss" onPress={() => update($, detail, () => null)} />
+        </Box>
         {bars}
       </Box>
     )
