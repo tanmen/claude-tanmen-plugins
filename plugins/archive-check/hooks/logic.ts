@@ -209,7 +209,7 @@ export function followupReasons(followups: readonly FollowUp[], m: Messages): Re
   }))
 }
 
-// このセッションで公開した Artifact。Artifact ツールの公開（action 無し / publish）の結果から拾う
+// このセッションで公開した Artifact。Artifact ツールの公開（action 無し / publish）か、claude-artifacts の MCP の道具の結果から拾う
 export type PublishedArtifact = { id: string; url: string; title: string }
 
 const ARTIFACT_URL = /https:\/\/claude\.ai\/(?:code\/)?artifact\/([A-Za-z0-9-]+)/
@@ -218,11 +218,55 @@ function artifactIdOf(url: string): string | null {
   return ARTIFACT_URL.exec(url)?.[1] ?? null
 }
 
+// Claude Code 2.1.355 の頃から、Artifact は組み込みの Artifact ツールではなく、この MCP サーバーの道具で作る
+const ARTIFACTS_MCP = 'mcp__claude-artifacts__'
+// 新しく作るときだけ slug を渡さない道具（渡したら、前からある Artifact の更新）
+const MCP_PUBLISH = ['publish_files', 'publish_version']
+
+// MCP の結果は text の並びで、1 つ目が slug・url・title を持つ JSON（後ろに Claude への注意書きが続く）
+function mcpArtifactOf(u: ToolUseLite): (PublishedArtifact & { slug: string }) | null {
+  const blocks = Array.isArray(u.result) ? u.result.map(b => (typeof b === 'object' && b !== null ? (b as { text?: unknown }).text : undefined)) : []
+  for (const text of [...blocks, u.text]) {
+    if (typeof text !== 'string') continue
+    let body: { slug?: unknown; url?: unknown; title?: unknown } | null = null
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (typeof parsed === 'object' && parsed !== null) body = parsed
+    } catch {
+      // JSON の後ろに注意書きが続いた本文。下で URL だけ拾う
+    }
+    const url = typeof body?.url === 'string' ? body.url : ARTIFACT_URL.exec(text)?.[0]
+    const id = url === undefined ? null : artifactIdOf(url)
+    if (url === undefined || id === null) continue
+    const slug = typeof body?.slug === 'string' ? body.slug : (/"slug\\?":\s*\\?"([\w-]+)/.exec(text)?.[1] ?? '')
+    const title = typeof body?.title === 'string' ? body.title : typeof u.input.title === 'string' ? u.input.title : ''
+    return { id, url, title, slug }
+  }
+  return null
+}
+
 export function publishedArtifacts(messages: readonly MessageLite[]): PublishedArtifact[] {
   const found = new Map<string, PublishedArtifact>()
   const deleted = new Set<string>()
+  // MCP の道具は URL の id ではなく slug で名指しして消すので、作ったときの対応を覚えておく
+  const idBySlug = new Map<string, string>()
   for (const msg of messages) {
     for (const u of msg.toolUses) {
+      if (u.tool.startsWith(ARTIFACTS_MCP)) {
+        const name = u.tool.slice(ARTIFACTS_MCP.length)
+        if (u.isError === true || u.text === undefined) continue
+        if (name === 'delete_artifact') {
+          const id = typeof u.input.slug === 'string' ? idBySlug.get(u.input.slug) : undefined
+          if (id !== undefined) deleted.add(id)
+        } else if (name === 'create_from_type' || (MCP_PUBLISH.includes(name) && u.input.slug === undefined)) {
+          // create_from_type の slug は型のもので、作った Artifact のものではない
+          const made = mcpArtifactOf(u)
+          if (made === null) continue
+          if (made.slug !== '') idBySlug.set(made.slug, made.id)
+          found.set(made.id, { id: made.id, url: made.url, title: made.title })
+        }
+        continue
+      }
       if (u.tool !== 'Artifact' || u.isError === true) continue
       const action = u.input.action ?? 'publish'
       if (action === 'delete') {
