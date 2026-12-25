@@ -820,6 +820,51 @@ test('作った Artifact を公開の記録から拾い、消したもの・資�
   expect(publishedArtifacts([assistant(made, art({ action: 'delete', url: 'https://claude.ai/artifact/BBB' }, undefined, 'denied', true))])).toHaveLength(1)
 })
 
+test('claude-artifacts の MCP の道具で作った Artifact も拾い、更新・失敗・消したものは数えない', () => {
+  // 実際の記録と同じ形: 1 つ目が JSON、後ろに Claude への注意書き
+  const answer = (slug: string, id: string, title: string) =>
+    JSON.stringify({ contract: '0.0.0', read: 'owner', seq: 1, slug, title, url: `https://claude.ai/artifact/${id}`, version: '1-a' })
+  const NOTE = "When you tell the user, say you created or updated the artifact. Don't say you published it."
+  const mcp = (name: string, input: Record<string, unknown>, json?: string, isError?: true) => ({
+    tool: `mcp__claude-artifacts__${name}`,
+    input,
+    ...(json === undefined ? {} : { result: [{ type: 'text', text: json }, { type: 'text', text: NOTE }], text: `${json}\n${NOTE}` }),
+    ...(isError ? { isError } : {}),
+  })
+  const files = [{ as: 'index.html', path: 'C:/scratch/index.html' }]
+  const made = mcp('publish_files', { title: '前後の絵', files }, answer('s-aaa', 'AAA', '前後の絵'))
+  const typed = mcp('create_from_type', { slug: 's-type', title: '型から' }, answer('s-ccc', 'CCC', '型から'))
+  const A = { id: 'AAA', url: 'https://claude.ai/artifact/AAA', title: '前後の絵' }
+  const C = { id: 'CCC', url: 'https://claude.ai/artifact/CCC', title: '型から' }
+
+  expect(
+    publishedArtifacts([
+      assistant(
+        made,
+        typed,
+        // slug を渡した公開は更新。このセッションで作ったものなら 1 件のまま、前の会話のものなら数えない
+        mcp('publish_files', { slug: 's-aaa', base_version: '1-a', files }, answer('s-aaa', 'AAA', '前後の絵')),
+        mcp('publish_files', { slug: 's-old', base_version: '1-a', files }, answer('s-old', 'OLD', '前の会話')),
+        // 読む・一覧・断られた公開・まだ終わっていない公開は数えない
+        mcp('get_artifact', { slug: 's-rrr' }, answer('s-rrr', 'RRR', '読んだだけ')),
+        mcp('list_artifacts', {}, `[${answer('s-lll', 'LLL', '一覧')}]`),
+        mcp('publish_files', { title: '失敗', files }, answer('s-eee', 'EEE', '失敗'), true),
+        mcp('publish_files', { title: '途中', files }),
+      ),
+    ]),
+  ).toEqual([A, C])
+
+  // 記録（result）が無く、本文だけのときも URL と、渡した題で拾う
+  const { result: _dropped, ...textOnly } = made as { result?: unknown } & typeof made
+  expect(publishedArtifacts([assistant(textOnly)])).toEqual([A])
+
+  // 消すのは slug で名指し。型の slug や、断られた削除・確認待ちの削除では消えない
+  const del = (slug: string, text?: string, isError?: true) => mcp('delete_artifact', { slug, artifact_title: 'x' }, text, isError)
+  expect(publishedArtifacts([assistant(made, typed, del('s-aaa', 'Deleted'))])).toEqual([C])
+  expect(publishedArtifacts([assistant(textOnly, typed, del('s-aaa', 'Deleted'))])).toEqual([C])
+  expect(publishedArtifacts([assistant(made, typed, del('s-type', 'Deleted'), del('s-ccc', 'denied', true), del('s-aaa'))])).toEqual([A, C])
+})
+
 test('背景タスクの終わりを知らせと TaskStop から引く', () => {
   const note = [
     '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>',
